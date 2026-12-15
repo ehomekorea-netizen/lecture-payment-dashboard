@@ -18,43 +18,180 @@ function formatWon(val) {
   return (Number(val) || 0).toLocaleString();
 }
 
-// 날짜 표시용 포맷터 (M월 D일 (요일))
+// ─────────────────────────────────────────────────────────────
+// 날짜 파싱 헬퍼 (단일 날짜 + 연속 출강 기간)
+//   · 단일: '2026-12-14', '2026-1-5'
+//   · 기간: '2026-12-14~2026-12-16', '2026-12-30~2027-01-01', '2026-12-30~01-01'
+// 연속 출강은 날짜별로 쪼개지 않고 1건의 강의(date 문자열에 '~' 포함)로 저장한다.
+// ─────────────────────────────────────────────────────────────
+const WEEKDAY_KO = ['일', '월', '화', '수', '목', '금', '토'];
+
+// 차시 선택 목록 (연속 출강은 24시간·40시간처럼 긴 시간을 쓰므로 넉넉히 제공)
+const CLASS_OPTIONS = [...Array.from({ length: 16 }, (_, i) => i + 1), 20, 24, 32, 40];
+// 한 건에 입력할 수 있는 총 차시 상한 (오입력 방지용 안전장치)
+const MAX_CLASSES = 500;
+
+// 'YYYY-MM-DD' → { year, month, day }
+function parseIsoYmd(str) {
+  const match = String(str || '').trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (!year || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return { year, month, day };
+}
+
+const ymdKey = (p) => p.year * 10000 + p.month * 100 + p.day;
+const ymdString = (p) => `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;
+const ymdWeekday = (p) => WEEKDAY_KO[new Date(p.year, p.month - 1, p.day).getDay()];
+
+// 강의 date 값 해석: 단일/기간 공통 결과를 돌려준다.
+// 파싱 불가(예: '12월 7일')면 null.
+function parseLectureDate(dateStr) {
+  const raw = String(dateStr || '').trim();
+  if (!raw) return null;
+  const segments = raw.split('~').map(s => s.trim()).filter(Boolean);
+  const startRaw = parseIsoYmd(segments[0]);
+  if (!startRaw) return null;
+
+  if (segments.length === 1) {
+    return {
+      isRange: false,
+      start: startRaw,
+      end: startRaw,
+      startKey: ymdKey(startRaw),
+      endKey: ymdKey(startRaw),
+      days: 1,
+      startStr: ymdString(startRaw),
+      endStr: ymdString(startRaw)
+    };
+  }
+
+  let endRaw = parseIsoYmd(segments[1]);
+  if (!endRaw) {
+    // '2026-12-30~01-01' 처럼 뒤쪽 연도를 생략한 표기도 허용
+    const short = segments[1].match(/^(\d{1,2})-(\d{1,2})$/);
+    if (short) {
+      const month = Number(short[1]);
+      const day = Number(short[2]);
+      if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+        endRaw = { year: startRaw.year + (month < startRaw.month ? 1 : 0), month, day };
+      }
+    }
+  }
+  if (!endRaw) {
+    return {
+      isRange: false,
+      start: startRaw,
+      end: startRaw,
+      startKey: ymdKey(startRaw),
+      endKey: ymdKey(startRaw),
+      days: 1,
+      startStr: ymdString(startRaw),
+      endStr: ymdString(startRaw)
+    };
+  }
+
+  // 시작일이 종료일보다 뒤인 데이터가 들어와도 표시는 항상 앞→뒤 순서로
+  const start = ymdKey(startRaw) <= ymdKey(endRaw) ? startRaw : endRaw;
+  const end = ymdKey(startRaw) <= ymdKey(endRaw) ? endRaw : startRaw;
+  const days = Math.round(
+    (Date.UTC(end.year, end.month - 1, end.day) - Date.UTC(start.year, start.month - 1, start.day)) / 86400000
+  ) + 1;
+
+  return {
+    isRange: true,
+    start,
+    end,
+    startKey: ymdKey(start),
+    endKey: ymdKey(end),
+    days: days > 0 ? days : 1,
+    startStr: ymdString(start),
+    endStr: ymdString(end)
+  };
+}
+
+// 기간 날짜인지 여부
+function isRangeDate(dateStr) {
+  const info = parseLectureDate(dateStr);
+  return !!(info && info.isRange);
+}
+
+// 두 날짜(YYYY-MM-DD) 사이 일수 (양끝 포함)
+function countDaysBetween(startStr, endStr) {
+  const start = parseIsoYmd(startStr);
+  const end = parseIsoYmd(endStr);
+  if (!start || !end) return 0;
+  const diff = Math.round(
+    (Date.UTC(end.year, end.month - 1, end.day) - Date.UTC(start.year, start.month - 1, start.day)) / 86400000
+  ) + 1;
+  return diff > 0 ? diff : 0;
+}
+
+// 날짜 표시용 포맷터
+//   단일: '2026년 12월 14일 (월)'
+//   기간: '2026년 12월 14일(월) ~ 16일(수) · 3일'
+//        '2026년 12월 30일(수) ~ 2027년 01월 01일(금) · 3일' (연/월이 다를 때)
 function formatDateDisplayFull(dateStr) {
   if (!dateStr) return '날짜 선택';
-  const match = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const info = parseLectureDate(dateStr);
+  if (info && info.isRange) {
+    const s = info.start;
+    const e = info.end;
+    const startText = `${s.year}년 ${String(s.month).padStart(2, '0')}월 ${String(s.day).padStart(2, '0')}일(${ymdWeekday(s)})`;
+    let endText;
+    if (s.year !== e.year) {
+      endText = `${e.year}년 ${String(e.month).padStart(2, '0')}월 ${String(e.day).padStart(2, '0')}일(${ymdWeekday(e)})`;
+    } else if (s.month !== e.month) {
+      endText = `${e.month}월 ${e.day}일(${ymdWeekday(e)})`;
+    } else {
+      endText = `${e.day}일(${ymdWeekday(e)})`;
+    }
+    return `${startText} ~ ${endText} · ${info.days}일`;
+  }
+  const match = String(dateStr).match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (match) {
     const [_, y, m, d] = match;
     const dateObj = new Date(Number(y), Number(m) - 1, Number(d));
-    const days = ['일', '월', '화', '수', '목', '금', '토'];
-    const dayOfWeek = days[dateObj.getDay()];
+    const dayOfWeek = WEEKDAY_KO[dateObj.getDay()];
     return `${y}년 ${m}월 ${d}일 (${dayOfWeek})`;
   }
   return dateStr;
 }
 
-// 캘린더 매칭용 함수 (Korean 포맷, ISO 포맷 지원)
-function matchesDate(lectureDate, targetYear, targetMonth, targetDay) {
-  if (!lectureDate) return false;
-  const match = lectureDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (match) {
-    return Number(match[1]) === targetYear && Number(match[2]) === (targetMonth + 1) && Number(match[3]) === targetDay;
-  }
-  const koreanDateStr = `${targetMonth + 1}월 ${targetDay}일`;
-  return lectureDate.replace(/\s+/g, '').includes(koreanDateStr.replace(/\s+/g, ''));
+// 목록/카드용 콤팩트 기간 표시 ('12.14(월)~12.16(수) · 3일'), 단일 날짜면 null
+function formatDateRangeBadge(dateStr) {
+  const info = parseLectureDate(dateStr);
+  if (!info || !info.isRange) return null;
+  const s = info.start;
+  const e = info.end;
+  return `${s.month}.${s.day}(${ymdWeekday(s)})~${e.month}.${e.day}(${ymdWeekday(e)}) · ${info.days}일`;
 }
 
-// 캘린더 선택일 매칭용 (Korean 포맷, ISO 포맷 지원)
+// 캘린더 매칭용 함수 (Korean 포맷, ISO 포맷, 기간 포맷 지원)
+function matchesDate(lectureDate, targetYear, targetMonth, targetDay) {
+  if (!lectureDate) return false;
+  const info = parseLectureDate(lectureDate);
+  if (info) {
+    const key = targetYear * 10000 + (targetMonth + 1) * 100 + targetDay;
+    return key >= info.startKey && key <= info.endKey;
+  }
+  const koreanDateStr = `${targetMonth + 1}월 ${targetDay}일`;
+  return String(lectureDate).replace(/\s+/g, '').includes(koreanDateStr.replace(/\s+/g, ''));
+}
+
+// 캘린더 선택일 매칭용 (Korean 포맷, ISO 포맷, 기간 포맷 지원)
+// 연속 출강은 기간 내 모든 날짜에 매칭되어 달력에 표시된다.
 function matchesCalendarDateFull(lectureDate, year, month, day) {
   if (!lectureDate) return false;
-  const match = lectureDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (match) {
-    const ly = parseInt(match[1], 10);
-    const lm = parseInt(match[2], 10);
-    const ld = parseInt(match[3], 10);
-    return ly === year && lm === (month + 1) && ld === day;
+  const info = parseLectureDate(lectureDate);
+  if (info) {
+    const key = year * 10000 + (month + 1) * 100 + day;
+    return key >= info.startKey && key <= info.endKey;
   }
   const cleanCal = `${month + 1}월 ${day}일`.replace(/\s+/g, '');
-  return lectureDate.replace(/\s+/g, '').includes(cleanCal);
+  return String(lectureDate).replace(/\s+/g, '').includes(cleanCal);
 }
 
 // 한국 공휴일 및 대체공휴일 체크 함수 (2025~2026년 기준)
@@ -746,25 +883,6 @@ export default function App() {
   const [dateMode, setDateMode] = useState('single'); // 'single' | 'range'
   const [endDate, setEndDate] = useState(getKstToday());
 
-  // 기간 범위 내 날짜 배열 구하기 (최대 31일 제한)
-  const getDatesInRange = (startStr, endStr) => {
-    if (!startStr) return [getKstToday()];
-    if (!endStr || endStr < startStr) return [startStr];
-    const dates = [];
-    let curr = new Date(startStr + 'T00:00:00');
-    const end = new Date(endStr + 'T00:00:00');
-    let count = 0;
-    while (curr <= end && count < 31) {
-      const yyyy = curr.getFullYear();
-      const mm = String(curr.getMonth() + 1).padStart(2, '0');
-      const dd = String(curr.getDate()).padStart(2, '0');
-      dates.push(`${yyyy}-${mm}-${dd}`);
-      curr.setDate(curr.getDate() + 1);
-      count++;
-    }
-    return dates.length > 0 ? dates : [startStr];
-  };
-
   // 모달 폼 상태
   const [formData, setFormData] = useState({
     institution: '',
@@ -779,15 +897,22 @@ export default function App() {
     customTax: 0
   });
 
+  // 월 추출: 기간 문자열('2026-12-30~2027-01-01')이면 시작일(월말쪽) 기준
   const extractMonth = (dateStr) => {
     if (!dateStr) return '';
-    if (/^\d{2}-\d{1,2}월$/.test(dateStr)) return dateStr;
-    if (/^\d{1,2}월$/.test(dateStr)) return dateStr;
+    const raw = String(dateStr).trim();
+    if (/^\d{2}-\d{1,2}월$/.test(raw)) return raw;
+    if (/^\d{1,2}월$/.test(raw)) return raw;
+
+    // 기간 날짜는 시작일만 사용해 월을 판단한다 (월말~월초 걸칠 때 시작일 기준)
+    let dateStr2 = raw.includes('~') ? raw.split('~')[0].trim() : raw;
+    const isoParts = parseIsoYmd(dateStr2);
+    if (isoParts) dateStr2 = ymdString(isoParts);
 
     const currentYear = new Date().getFullYear();
     
     // Format 2: "2026-06-30" (YYYY-MM-DD)
-    const m2 = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    const m2 = dateStr2.match(/^(\d{4})-(\d{2})-(\d{2})$/);
     if (m2) {
       const year = parseInt(m2[1], 10);
       const month = parseInt(m2[2], 10);
@@ -800,7 +925,7 @@ export default function App() {
     }
 
     // Format 4: "2025년 12월"
-    const mYearMonth = dateStr.match(/(\d{4})년\s*(\d+)월/);
+    const mYearMonth = dateStr2.match(/(\d{4})년\s*(\d+)월/);
     if (mYearMonth) {
       const year = parseInt(mYearMonth[1], 10);
       const month = parseInt(mYearMonth[2], 10);
@@ -812,20 +937,23 @@ export default function App() {
       }
     }
 
-    const m1 = dateStr.match(/(\d+)월/);
+    const m1 = dateStr2.match(/(\d+)월/);
     if (m1) return `${parseInt(m1[1], 10)}월`;
     
-    const m3 = dateStr.match(/^(\d{1,2})-\d{1,2}$/);
+    const m3 = dateStr2.match(/^(\d{1,2})-\d{1,2}$/);
     if (m3) return `${parseInt(m3[1], 10)}월`;
     
     return '';
   };
 
+  // 강의의 연도 추출: 기간 문자열이면 시작일 기준
   const getLectureYear = (l) => {
     if (!l) return statsYear;
-    // 2. Try date (format YYYY-MM-DD)
-    if (l.date && l.date.startsWith('20')) {
-      const match = l.date.match(/^(\d{4})/);
+    const info = parseLectureDate(l.date);
+    if (info) return info.start.year;
+    // 2. Try date (format YYYY-MM-DD 등 20xx로 시작하는 문자열)
+    if (l.date && String(l.date).startsWith('20')) {
+      const match = String(l.date).match(/^(\d{4})/);
       if (match) return parseInt(match[1], 10);
     }
     // 3. Try parsing year from month (if format is "25-12월")
@@ -1616,11 +1744,30 @@ ${aiText}
       return;
     }
 
-    if (Number(formData.classes) > 16) {
-      alert('총 강의 시간(차시)은 최대 16차시까지만 선택할 수 있습니다.');
+    if (Number(formData.classes) > MAX_CLASSES) {
+      alert(`총 강의 시간(차시)은 한 건에 최대 ${MAX_CLASSES}차시까지만 입력할 수 있습니다.`);
       const el = document.querySelector('input[name="classes"]') || document.querySelector('select[name="classes"]');
       if (el) el.focus();
       return;
+    }
+
+    // 연속 출강은 날짜별로 쪼개지 않고 1건으로 저장한다.
+    const now = new Date();
+    const startDateVal = formData.date || `${now.getMonth() + 1}월 ${now.getDate()}일`;
+
+    let lectureDate = startDateVal;
+    if (dateMode === 'range') {
+      if (!endDate) {
+        alert('연속 출강 종료일을 선택해 주세요.');
+        return;
+      }
+      if (endDate < startDateVal) {
+        alert('종료일이 시작일보다 빠릅니다. 출강 기간을 다시 확인해 주세요.');
+        const el = document.querySelector('input[name="date"]');
+        if (el) el.focus();
+        return;
+      }
+      lectureDate = endDate === startDateVal ? startDateVal : `${startDateVal}~${endDate}`;
     }
 
     const { expectedAmount, deduction, netAmount } = calculateFees(
@@ -1632,16 +1779,8 @@ ${aiText}
       formData.isPaid
     );
 
-    const now = new Date();
-    const startDateVal = formData.date || `${now.getMonth() + 1}월 ${now.getDate()}일`;
-
-    // 연속 출강 모드(range)일 경우 범위 내 모든 날짜 추출, 단일 모드 혹은 수정 모드일 경우 1일
-    const targetDates = (!editingLecture && dateMode === 'range') 
-      ? getDatesInRange(startDateVal, endDate) 
-      : [startDateVal];
-
-    const generatedLectures = targetDates.map((dVal, idx) => ({
-      id: editingLecture ? editingLecture.id : `lect-${Date.now()}-${idx}-${Math.random().toString(36).substr(2, 4)}`,
+    const newLecture = {
+      id: editingLecture ? editingLecture.id : `lect-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
       institution: formData.institution,
       venue: formData.venue || '',
       role: formData.role || 'Main',
@@ -1651,18 +1790,18 @@ ${aiText}
       transportFee: Number(formData.transportFee),
       deduction,
       netAmount,
-      date: dVal,
-      month: extractMonth(dVal),
+      date: lectureDate,
+      month: extractMonth(lectureDate),
       isPaid: formData.isPaid,
       taxRate: formData.taxRate,
       customTax: Number(formData.customTax)
-    }));
+    };
 
     let updatedList;
     if (editingLecture) {
-      updatedList = lectures.map(l => l.id === editingLecture.id ? generatedLectures[0] : l);
+      updatedList = lectures.map(l => l.id === editingLecture.id ? newLecture : l);
     } else {
-      updatedList = [...generatedLectures, ...lectures];
+      updatedList = [newLecture, ...lectures];
     }
 
     setLectures(updatedList);
@@ -1671,7 +1810,7 @@ ${aiText}
     setCustomRateActive(false);
     setCustomClassesActive(false);
     setDateMode('single');
-    setEndDate(new Date().toISOString().slice(0, 10));
+    setEndDate(getKstToday());
 
     setFormData({
       institution: '',
@@ -1819,10 +1958,15 @@ ${aiText}
   const handleEditClick = (lecture) => {
     setEditingLecture(lecture);
     const isCustomRate = lecture.rate < 10000 || lecture.rate > 150000 || lecture.rate % 10000 !== 0;
-    const isCustomClasses = lecture.classes < 1 || lecture.classes > 16 || !Number.isInteger(lecture.classes);
+    const isCustomClasses = !CLASS_OPTIONS.includes(Number(lecture.classes));
     setCustomRateActive(isCustomRate);
     setCustomClassesActive(isCustomClasses);
-    setDateMode('single');
+
+    // 기존 date가 '2026-12-14~2026-12-16' 형태(연속 출강)면 기간 모드로 복원
+    const dateInfo = parseLectureDate(lecture.date);
+    const editIsRange = !!(dateInfo && dateInfo.isRange);
+    setDateMode(editIsRange ? 'range' : 'single');
+    setEndDate(editIsRange ? dateInfo.endStr : (parseIsoYmd(lecture.date) ? ymdString(parseIsoYmd(lecture.date)) : getKstToday()));
     setFormData({
       institution: lecture.institution,
       venue: lecture.venue || '',
@@ -1831,7 +1975,7 @@ ${aiText}
       classes: lecture.classes,
       transportFee: lecture.transportFee,
       month: lecture.month,
-      date: lecture.date,
+      date: editIsRange ? dateInfo.startStr : lecture.date,
       isPaid: lecture.isPaid,
       taxRate: lecture.taxRate || '3.3%',
       customTax: lecture.customTax || 0,
@@ -2419,7 +2563,9 @@ ${aiText}
           const dayIncome = {};
           lecturesForYear.forEach(l => {
             if (!l.date) return;
-            const dayNum = new Date(l.date).getDay();
+            const _dateInfo = parseLectureDate(l.date);
+            if (!_dateInfo) return;
+            const dayNum = new Date(_dateInfo.start.year, _dateInfo.start.month - 1, _dateInfo.start.day).getDay();
             const dayName = dayMap[dayNum] || '월요일';
             const amt = l.isPaid ? (l.netAmount || 0) : (l.expectedAmount || 0);
             dayIncome[dayName] = (dayIncome[dayName] || 0) + amt;
@@ -3206,29 +3352,29 @@ function doPost(e) {
                     }
 
                     const isRecentlyPaid = recentlyPaidCardId === l.id;
+                    const lectureDateInfo = parseLectureDate(l.date);
                     const isOverduePending = (() => {
-                      if (l.isPaid || !l.date) return false;
+                      if (l.isPaid || !l.date || !lectureDateInfo) return false;
                       const today = new Date();
                       today.setHours(0, 0, 0, 0);
-                      const m = l.date.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-                      if (m) {
-                        const lectureDate = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-                        return lectureDate < today;
-                      }
-                      return false;
+                      const s2 = lectureDateInfo.start;
+                      const lectureDate = new Date(s2.year, s2.month - 1, s2.day);
+                      return lectureDate < today;
                     })();
                     const dateInfo = (() => {
-                      if (!l.date) return { text: '', isWeekend: false };
-                      const match = l.date.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-                      if (match) {
-                        const [_, y, m, d] = match;
-                        const dateObj = new Date(Number(y), Number(m) - 1, Number(d));
-                        const days = ['일', '월', '화', '수', '목', '금', '토'];
-                        const dayName = days[dateObj.getDay()];
+                      if (!l.date) return { text: '', isWeekend: false, rangeBadge: null };
+                      if (lectureDateInfo) {
+                        const s2 = lectureDateInfo.start;
+                        const dateObj = new Date(s2.year, s2.month - 1, s2.day);
+                        const dayName = WEEKDAY_KO[dateObj.getDay()];
                         const isWeekend = dateObj.getDay() === 0 || dateObj.getDay() === 6;
-                        return { text: ` (${dayName})`, isWeekend };
+                        const rangeBadge = formatDateRangeBadge(l.date);
+                        if (rangeBadge) {
+                          return { text: '', isWeekend, rangeBadge };
+                        }
+                        return { text: ` (${dayName})`, isWeekend, rangeBadge: null };
                       }
-                      return { text: '', isWeekend: false };
+                      return { text: '', isWeekend: false, rangeBadge: null };
                     })();
                     return (
                       <div
@@ -3250,7 +3396,7 @@ function doPost(e) {
                                   background: dateInfo.isWeekend ? 'rgba(239, 68, 68, 0.08)' : 'rgba(30,58,138,0.07)',
                                   color: dateInfo.isWeekend ? '#EF4444' : '#1E3A8A'
                                 }}>
-                                  {l.date || '날짜 미지정'}{dateInfo.text}
+                                  {dateInfo.rangeBadge || (l.date || '날짜 미지정') + dateInfo.text}
                                 </span>
                                 {l.role === 'Assistant' && <span className="text-[11px] font-black text-slate-400 border border-slate-200 px-1.5 rounded flex-shrink-0">보조</span>}
                               </div>
@@ -3399,7 +3545,9 @@ function doPost(e) {
                     
                     const hasWarning = dayLectures.some(l => {
                       if (l.isPaid) return false;
-                      const lectureDate = new Date(l.date);
+                      const _info = parseLectureDate(l.date);
+                      if (!_info) return false;
+                      const lectureDate = new Date(_info.start.year, _info.start.month - 1, _info.start.day);
                       if (isNaN(lectureDate.getTime())) return false;
                       const diffTime = Math.abs(new Date() - lectureDate);
                       const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
@@ -4652,7 +4800,7 @@ function doPost(e) {
                           type="button"
                           onClick={() => {
                             setCustomClassesActive(false);
-                            if (formData.classes < 1 || formData.classes > 16 || !Number.isInteger(formData.classes)) {
+                            if (!CLASS_OPTIONS.includes(Number(formData.classes))) {
                               setFormData(prev => ({ ...prev, classes: 4 }));
                             }
                           }}
@@ -4674,7 +4822,7 @@ function doPost(e) {
                         }}
                         className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-center font-black text-[12px] text-[#0F172A] focus:outline-none focus:border-[#1E3A8A] required-pulse"
                       >
-                        {Array.from({length: 16}, (_, i) => i + 1).map(c => (
+                        {CLASS_OPTIONS.map(c => (
                           <option key={c} value={c}>{c}차시</option>
                         ))}
                         <option value="custom">직접 입력...</option>
@@ -4703,30 +4851,28 @@ function doPost(e) {
                       <Calendar size={13} className="text-[#1E3A8A]" />
                       <span>출강 날짜</span>
                     </label>
-                    {!editingLecture && (
-                      <div className="flex bg-slate-200/70 p-0.5 rounded-lg text-[10.5px] font-bold">
-                        <button
-                          type="button"
-                          onClick={() => setDateMode('single')}
-                          className={`px-2.5 py-1 rounded-md transition-all ${dateMode === 'single' ? 'bg-white text-[#1E3A8A] font-black shadow-sm' : 'text-slate-500'}`}
-                        >
-                          1일 (단일)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDateMode('range');
-                            if (!endDate || endDate < formData.date) setEndDate(formData.date);
-                          }}
-                          className={`px-2.5 py-1 rounded-md transition-all ${dateMode === 'range' ? 'bg-[#1E3A8A] text-white font-black shadow-sm' : 'text-slate-500'}`}
-                        >
-                          연속 출강 (기간)
-                        </button>
-                      </div>
-                    )}
+                    <div className="flex bg-slate-200/70 p-0.5 rounded-lg text-[10.5px] font-bold">
+                      <button
+                        type="button"
+                        onClick={() => setDateMode('single')}
+                        className={`px-2.5 py-1 rounded-md transition-all ${dateMode === 'single' ? 'bg-white text-[#1E3A8A] font-black shadow-sm' : 'text-slate-500'}`}
+                      >
+                        1일 (단일)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDateMode('range');
+                          if (!endDate || endDate < formData.date) setEndDate(formData.date);
+                        }}
+                        className={`px-2.5 py-1 rounded-md transition-all ${dateMode === 'range' ? 'bg-[#1E3A8A] text-white font-black shadow-sm' : 'text-slate-500'}`}
+                      >
+                        연속 출강 (기간)
+                      </button>
+                    </div>
                   </div>
 
-                  {dateMode === 'single' || editingLecture ? (
+                  {dateMode === 'single' ? (
                     <div className="relative">
                       <input
                         type="date"
@@ -4773,6 +4919,12 @@ function doPost(e) {
                               min={formData.date}
                               onClick={(e) => { try { e.target.showPicker && e.target.showPicker(); } catch(err){} }}
                               onChange={(e) => setEndDate(e.target.value)}
+                              onInvalid={(e) => {
+                                e.preventDefault();
+                                if (formData.date && endDate && endDate < formData.date) {
+                                  alert('종료일이 시작일보다 빠릅니다. 출강 기간을 다시 확인해 주세요.');
+                                }
+                              }}
                               className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
                             />
                             <div className="px-3 py-2 border border-slate-200 rounded-xl bg-white flex items-center justify-between text-[11.5px] font-black text-slate-800 date-pulse cursor-pointer">
@@ -4783,11 +4935,19 @@ function doPost(e) {
                         </div>
                       </div>
 
-                      {/* 일괄 생성 요약 뱃지 */}
-                      <div className="flex items-center justify-end pt-1">
-                        <span className="text-[10.5px] font-black text-[#1E3A8A] bg-blue-50 px-2.5 py-1 rounded-lg border border-blue-100/60">
-                          총 {getDatesInRange(formData.date, endDate).length}일간 출강 ({getDatesInRange(formData.date, endDate).length}개 일정 생성)
-                        </span>
+                      {/* 연속 출강 통합 등록 안내 뱃지 */}
+                      <div className="flex flex-col gap-1 pt-1">
+                        {endDate && formData.date && endDate < formData.date ? (
+                          <span className="text-[10px] font-black text-red-500 text-right">
+                            ⚠️ 종료일이 시작일보다 빠릅니다. 기간을 다시 확인해 주세요.
+                          </span>
+                        ) : (
+                          <div className="flex items-center justify-end">
+                            <span className="text-[10.5px] font-black text-[#1E3A8A] bg-blue-50 px-2.5 py-1 rounded-lg border border-blue-100/60 leading-relaxed">
+                              총 {countDaysBetween(formData.date, endDate)}일간 연속 출강 (1건으로 통합 등록 · {countDaysBetween(formData.date, endDate)}일 모두 달력에 표시)
+                            </span>
+                          </div>
+                        )}
                       </div>
                     </div>
                   )}
@@ -5037,6 +5197,8 @@ function doPost(e) {
                       setEditingLecture(null);
                       setCustomRateActive(false);
                       setCustomClassesActive(false);
+                      setDateMode('single');
+                      setEndDate(new Date().toISOString().slice(0, 10));
                       setFormData({
                         institution: '',
                         venue: '',
@@ -5568,6 +5730,11 @@ function doPost(e) {
                               {l.role === 'Assistant' ? '보조강사' : '주강사'}
                             </span>
                           </div>
+                          {isRangeDate(l.date) && (
+                            <span className="text-[10px] font-bold text-slate-400 truncate">
+                              {formatDateDisplayFull(l.date)} 연속 출강 1건
+                            </span>
+                          )}
                         </div>
                         
                         <span className={`text-[10px] font-black px-2.5 py-1 rounded-xl border flex-shrink-0 ${
